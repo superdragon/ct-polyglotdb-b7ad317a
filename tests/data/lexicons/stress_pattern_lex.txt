@@ -1,0 +1,6 @@
+word,stress_pattern
+acoustic,new-0
+corpus,1-0
+on,0
+intensity,new-0-0
+words,1
