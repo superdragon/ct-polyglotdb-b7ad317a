@@ -1,3 +1,4 @@
+import copy
 import csv
 import logging
 import os
@@ -159,6 +160,48 @@ class ImportContext(StructuredContext):
         log.info("Finished adding discourse {}!".format(data.name))
         log.debug("Total time taken: {} seconds".format(time.time() - begin))
 
+    def _rollback_import(self, added_discourses, existing_before, hierarchy_snapshot):
+        """
+        Undo a partially-completed import so the corpus returns to its
+        pre-import state.
+
+        Removes only the discourses that were newly added during the current
+        import attempt (via :meth:`~polyglotdb.corpus.base.BaseContext.remove_discourse`,
+        which also clears the now-orphaned type and speaker nodes). Discourses
+        that already existed before this attempt (``existing_before``) are never
+        touched, so previously-imported speakers, utterances and shared types
+        are preserved -- including when an import is rejected because one of its
+        discourses already exists. Finally restores the cached Hierarchy to the
+        supplied snapshot.
+
+        Parameters
+        ----------
+        added_discourses : list
+            Names of discourses recorded during the failed import attempt
+        existing_before : set
+            Discourse names that were already present before the attempt began;
+            these are left untouched by the rollback
+        hierarchy_snapshot : :class:`~polyglotdb.structure.Hierarchy`
+            The Hierarchy as it was before the import attempt began
+        """
+        for name in added_discourses:
+            if name in existing_before:
+                # Pre-existing discourse (e.g. an "already exists" rejection):
+                # leave it and its data completely untouched.
+                continue
+            try:
+                if name in self.discourses:
+                    self.remove_discourse(name)
+            except Exception:
+                # Best-effort cleanup: keep removing the remaining discourses
+                # even if one removal fails, and never raise from rollback.
+                log = logging.getLogger("{}_loading".format(self.corpus_name))
+                log.warning("Failed to roll back discourse {}".format(name), exc_info=True)
+        # Restore the Hierarchy (in-memory and on-disk cache) to its prior state
+        # so a subsequent retry is not confused by types from the failed import.
+        self.hierarchy = hierarchy_snapshot
+        self.cache_hierarchy()
+
     def load(self, parser, path):
         """
         Use a specified parser on a path to either a directory or a single
@@ -207,18 +250,31 @@ class ImportContext(StructuredContext):
         if data is None:
             return []
 
-        self.initialize_import(data.speakers, data.token_headers, data.hierarchy.subannotations)
-        self.add_types(*data.types(self.corpus_name))
-        self.add_discourse(data)
-        speakers = data.speakers
-        token_headers = data.token_headers
-        self.finalize_import(
-            speakers,
-            token_headers,
-            parser.hierarchy,
-            parser.call_back,
-            parser.stop_check,
-        )
+        # Snapshot the hierarchy so a failed import can be rolled back to the
+        # exact pre-import state (see _rollback_import).
+        hierarchy_snapshot = copy.deepcopy(self.hierarchy)
+        existing_before = set(self.discourses)
+        added = []
+        try:
+            self.initialize_import(
+                data.speakers, data.token_headers, data.hierarchy.subannotations
+            )
+            self.add_types(*data.types(self.corpus_name))
+            # Record before add_discourse so a discourse that fails after
+            # committing its Discourse/Speaker nodes is still cleaned up
+            # (_rollback_import guards on whether it actually exists).
+            added.append(data.name)
+            self.add_discourse(data)
+            self.finalize_import(
+                data.speakers,
+                data.token_headers,
+                parser.hierarchy,
+                parser.call_back,
+                parser.stop_check,
+            )
+        except Exception:
+            self._rollback_import(added, existing_before, hierarchy_snapshot)
+            raise
         return []
 
     def load_directory(self, parser, path):
@@ -300,27 +356,41 @@ class ImportContext(StructuredContext):
             )
         if call_back is not None:
             call_back("Importing types...")
-        self.initialize_import(speakers, token_headers, subannotations)
-        self.add_types(types, type_headers)
+        # Snapshot the hierarchy so a failed import can be rolled back to the
+        # exact pre-import state (see _rollback_import).
+        hierarchy_snapshot = copy.deepcopy(self.hierarchy)
+        existing_before = set(self.discourses)
+        added = []
+        try:
+            self.initialize_import(speakers, token_headers, subannotations)
+            self.add_types(types, type_headers)
 
-        if call_back is not None:
-            call_back("Parsing files...")
-            call_back(0, len(file_tuples))
-        for i, t in enumerate(file_tuples):
-            if parser.stop_check is not None and parser.stop_check():
-                return
-            root, filename = t
-            name = os.path.splitext(filename)[0]
             if call_back is not None:
-                call_back("Parsing file {} of {} ({})...".format(i + 1, len(file_tuples), name))
-                call_back(i)
-            path = os.path.join(root, filename)
-            try:
+                call_back("Parsing files...")
+                call_back(0, len(file_tuples))
+            for i, t in enumerate(file_tuples):
+                if parser.stop_check is not None and parser.stop_check():
+                    return
+                root, filename = t
+                name = os.path.splitext(filename)[0]
+                if call_back is not None:
+                    call_back(
+                        "Parsing file {} of {} ({})...".format(i + 1, len(file_tuples), name)
+                    )
+                    call_back(i)
+                path = os.path.join(root, filename)
+                # A parse failure here aborts the whole batch and triggers a
+                # rollback rather than silently skipping the offending file, so
+                # the corpus never ends up partially imported.
                 data = parser.parse_discourse(path)
-            except ParseError:
-                continue
-            self.add_discourse(data)
-        self.finalize_import(
-            speakers, token_headers, parser.hierarchy, call_back, parser.stop_check
-        )
+                # Record before add_discourse so a discourse that fails after
+                # committing its Discourse/Speaker nodes is still cleaned up.
+                added.append(data.name)
+                self.add_discourse(data)
+            self.finalize_import(
+                speakers, token_headers, parser.hierarchy, call_back, parser.stop_check
+            )
+        except Exception:
+            self._rollback_import(added, existing_before, hierarchy_snapshot)
+            raise
         parser.call_back = call_back
