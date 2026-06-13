@@ -1,7 +1,9 @@
+import copy
 import csv
 import logging
 import os
 import re
+import shutil
 import time
 from collections import defaultdict
 
@@ -109,6 +111,95 @@ class ImportContext(StructuredContext):
         import_csvs(self, speakers, token_headers, hierarchy, call_back, stop_check)
         self.encode_hierarchy()
 
+    def _snapshot_import_state(self):
+        """Capture corpus state before import for rollback on failure."""
+        discourses_before = set(self.discourses)
+        speakers_before = set(self.speakers)
+        hierarchy_snapshot = copy.deepcopy(self.hierarchy)
+        corpus_existed = self.exists()
+        return {
+            "discourses_before": discourses_before,
+            "speakers_before": speakers_before,
+            "hierarchy_snapshot": hierarchy_snapshot,
+            "corpus_existed": corpus_existed,
+        }
+
+    def _rollback_import(self, attempted_discourses, snapshot):
+        """
+        Roll back partial import data for discourses created during a failed import.
+
+        Only discourses that did NOT exist before this import (not in snapshot)
+        are removed. Pre-existing discourses are never touched.
+        """
+        log = logging.getLogger("{}_loading".format(self.corpus_name))
+        log.warning("Rolling back partial import data...")
+
+        discourses_to_remove = attempted_discourses - snapshot["discourses_before"]
+        current_annotation_types = list(self.hierarchy.annotation_types)
+        cypher_name = self.cypher_safe_name
+
+        for discourse_name in discourses_to_remove:
+            log.info("Removing partial data for discourse: %s", discourse_name)
+
+            # Delete subannotation nodes (connected via :annotates, not :spoken_in)
+            for at, subannotations in self.hierarchy.subannotations.items():
+                for sub in subannotations:
+                    stmt = (
+                        "MATCH (d:Discourse:{corpus})<-[:spoken_in]-"
+                        "(n:{corpus}:{atype})<-[:annotates]-(s:{sub}) "
+                        "WHERE d.name = $discourse DETACH DELETE s"
+                    ).format(corpus=cypher_name, atype=at, sub=sub)
+                    self.execute_cypher(stmt, discourse=discourse_name)
+
+            # Delete all token nodes connected to this discourse
+            for at in current_annotation_types:
+                stmt = (
+                    "MATCH (d:Discourse:{corpus})<-[:spoken_in]-"
+                    "(n:{corpus}:{atype}) "
+                    "WHERE d.name = $discourse DETACH DELETE n"
+                ).format(corpus=cypher_name, atype=at)
+                self.execute_cypher(stmt, discourse=discourse_name)
+
+            # Delete the Discourse node
+            stmt = (
+                "MATCH (d:Discourse:{corpus}) "
+                "WHERE d.name = $discourse DETACH DELETE d"
+            ).format(corpus=cypher_name)
+            self.execute_cypher(stmt, discourse=discourse_name)
+
+        # Delete orphaned type nodes (no tokens point to them via :is_a)
+        for at in current_annotation_types:
+            stmt = (
+                "MATCH (t:{type}_type:{corpus}) "
+                "WHERE NOT (t)<-[:is_a]-() DETACH DELETE t"
+            ).format(type=at, corpus=cypher_name)
+            self.execute_cypher(stmt)
+
+        # Delete orphaned Speaker nodes (no speaks_in relationships remain)
+        stmt = (
+            "MATCH (s:Speaker:{corpus}) "
+            "WHERE NOT (s)-[:speaks_in]->(:Discourse) DETACH DELETE s"
+        ).format(corpus=cypher_name)
+        self.execute_cypher(stmt)
+
+        # If corpus was brand new, remove the Corpus node
+        if not snapshot["corpus_existed"]:
+            self.execute_cypher(
+                "MATCH (n:Corpus) WHERE n.name = $corpus_name DETACH DELETE n",
+                corpus_name=self.corpus_name,
+            )
+
+        # Restore hierarchy to pre-import state
+        self.hierarchy = snapshot["hierarchy_snapshot"]
+        self.cache_hierarchy()
+
+        # Clean up any leftover temporary CSV files
+        csv_dir = self.config.temporary_directory("csv")
+        if os.path.exists(csv_dir):
+            shutil.rmtree(csv_dir, ignore_errors=True)
+
+        log.warning("Rollback complete.")
+
     def add_discourse(self, data):
         """
         Set up a discourse to be imported to the Neo4j database
@@ -187,19 +278,19 @@ class ImportContext(StructuredContext):
 
     def load_discourse(self, parser, path):
         """
-        initializes, adds types, adds data, and finalizes import
+        initializes, adds types, adds data, and finalizes import.
+        On failure, rolls back any partial data to keep the corpus clean.
 
         Parameters
         ----------
         parser : :class:`~polyglotdb.io.parsers.BaseParser`
                 the type of parser used for corpus
         path : str
-            the location of the discourse
+                the location of the discourse
 
         Returns
         -------
         empty list
-
         """
         data = parser.parse_discourse(path)
 
@@ -207,31 +298,40 @@ class ImportContext(StructuredContext):
         if data is None:
             return []
 
-        self.initialize_import(data.speakers, data.token_headers, data.hierarchy.subannotations)
-        self.add_types(*data.types(self.corpus_name))
-        self.add_discourse(data)
-        speakers = data.speakers
-        token_headers = data.token_headers
-        self.finalize_import(
-            speakers,
-            token_headers,
-            parser.hierarchy,
-            parser.call_back,
-            parser.stop_check,
-        )
+        # Snapshot state BEFORE any database modifications
+        snapshot = self._snapshot_import_state()
+        new_discourse = data.name
+
+        try:
+            self.initialize_import(
+                data.speakers, data.token_headers, data.hierarchy.subannotations
+            )
+            self.add_types(*data.types(self.corpus_name))
+            self.add_discourse(data)
+            self.finalize_import(
+                data.speakers,
+                data.token_headers,
+                parser.hierarchy,
+                parser.call_back,
+                parser.stop_check,
+            )
+        except Exception:
+            self._rollback_import({new_discourse}, snapshot)
+            raise
         return []
 
     def load_directory(self, parser, path):
         """
         Checks if it can parse each file in dir,
-        initializes, adds types, adds data, and finalizes import
+        initializes, adds types, adds data, and finalizes import.
+        On failure after initialize_import, rolls back all newly added discourses.
 
         Parameters
         ----------
         parser : :class:`~polyglotdb.io.parsers.BaseParser`
                 the type of parser used for corpus
         path : str
-            the location of the directory
+                the location of the directory
 
         Returns
         -------
@@ -298,29 +398,43 @@ class ImportContext(StructuredContext):
                     parser.name, "\n\n".join(errors)
                 )
             )
-        if call_back is not None:
-            call_back("Importing types...")
-        self.initialize_import(speakers, token_headers, subannotations)
-        self.add_types(types, type_headers)
 
-        if call_back is not None:
-            call_back("Parsing files...")
-            call_back(0, len(file_tuples))
-        for i, t in enumerate(file_tuples):
-            if parser.stop_check is not None and parser.stop_check():
-                return
-            root, filename = t
-            name = os.path.splitext(filename)[0]
+        # === ROLLBACK BOUNDARY: Everything below modifies the database ===
+
+        snapshot = self._snapshot_import_state()
+        attempted_discourses = set()
+
+        try:
             if call_back is not None:
-                call_back("Parsing file {} of {} ({})...".format(i + 1, len(file_tuples), name))
-                call_back(i)
-            path = os.path.join(root, filename)
-            try:
-                data = parser.parse_discourse(path)
-            except ParseError:
-                continue
-            self.add_discourse(data)
-        self.finalize_import(
-            speakers, token_headers, parser.hierarchy, call_back, parser.stop_check
-        )
-        parser.call_back = call_back
+                call_back("Importing types...")
+            self.initialize_import(speakers, token_headers, subannotations)
+            self.add_types(types, type_headers)
+
+            if call_back is not None:
+                call_back("Parsing files...")
+                call_back(0, len(file_tuples))
+            for i, t in enumerate(file_tuples):
+                if parser.stop_check is not None and parser.stop_check():
+                    return
+                root, filename = t
+                name = os.path.splitext(filename)[0]
+                if call_back is not None:
+                    call_back(
+                        "Parsing file {} of {} ({})...".format(i + 1, len(file_tuples), name)
+                    )
+                    call_back(i)
+                path = os.path.join(root, filename)
+                try:
+                    data = parser.parse_discourse(path)
+                except ParseError:
+                    continue
+                attempted_discourses.add(data.name)
+                self.add_discourse(data)
+            self.finalize_import(
+                speakers, token_headers, parser.hierarchy, call_back, parser.stop_check
+            )
+        except Exception:
+            self._rollback_import(attempted_discourses, snapshot)
+            raise
+        finally:
+            parser.call_back = call_back
